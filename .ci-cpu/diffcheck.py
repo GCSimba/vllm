@@ -9,6 +9,8 @@ Usage: python diffcheck.py http://127.0.0.1:8000 [suite ...]
 """
 
 import json
+import os
+import re
 import sys
 import traceback
 from collections import defaultdict
@@ -20,6 +22,10 @@ ONLY = set(sys.argv[2:])
 client = httpx.Client(base_url=BASE, timeout=1200)
 FAILS: list[str] = []
 _MODEL = None
+SKIP = re.compile(os.environ["DIFFCHECK_SKIP"]) if os.environ.get("DIFFCHECK_SKIP") else None
+RECORD_PATH = os.environ.get("DIFFCHECK_RECORD")
+RECORD: dict[str, dict] = {}
+_CURRENT_TEST = ["?"]
 
 
 def model_name():
@@ -32,9 +38,13 @@ def model_name():
 def post(path, body):
     r = client.post(path, json=body)
     try:
-        return r.status_code, r.json()
+        status, data = r.status_code, r.json()
     except Exception:
-        return r.status_code, r.text
+        status, data = r.status_code, r.text
+    if RECORD_PATH:
+        key = f"{_CURRENT_TEST[0]} {path} {json.dumps(body, sort_keys=True)}"
+        RECORD[key] = {"status": status, "body": data}
+    return status, data
 
 
 def sse(path, body):
@@ -63,6 +73,15 @@ def sse(path, body):
                 obj = {"_raw": payload}
             events.append((event_name, obj))
     return status, events
+
+
+def begin(name):
+    """Mark the start of a test; return False if DIFFCHECK_SKIP matches it."""
+    _CURRENT_TEST[0] = name
+    if SKIP is not None and SKIP.search(name):
+        print(f"[SKIP] {name}", flush=True)
+        return False
+    return True
 
 
 def report(name, problems):
@@ -184,6 +203,8 @@ def accumulate_chat(events, problems):
 
 
 def compare_chat(name, body, stream_extra=None):
+    if not begin(name):
+        return None
     body = {"model": model_name(), "temperature": 0, **body}
     problems = []
     s1, full = post("/v1/chat/completions", body)
@@ -313,6 +334,8 @@ def chat_checks():
     compare_chat("chat/min_tokens", {"messages": CAPITAL, "max_tokens": 30, "min_tokens": 20, **NOTHINK})
     compare_chat("chat/logit_bias", {"messages": CAPITAL, "max_tokens": 20, "logit_bias": {"59604": -100}, **NOTHINK})
     # beam search: non-stream only (usage vs outputs)
+    if not begin("chat/beam-search"):
+        return
     s, full = post("/v1/chat/completions", {"model": model_name(), "messages": CAPITAL, "max_tokens": 16,
                                             "n": 2, "use_beam_search": True, "temperature": 0, **NOTHINK})
     if s != 200:
@@ -353,6 +376,8 @@ def tokenize_checks():
                      "add_generation_prompt": False, "continue_final_message": True},
     }
     for name, v in variants.items():
+        if not begin(f"tokenize/{name}"):
+            continue
         s, tok = post("/tokenize", {"model": model_name(), **v})
         s2, chat = post("/v1/chat/completions", {"model": model_name(), "max_tokens": 1, **v})
         if s != 200 or s2 != 200:
@@ -407,6 +432,8 @@ def accumulate_cmpl(events, problems):
 
 
 def compare_cmpl(name, body):
+    if not begin(name):
+        return
     body = {"model": model_name(), "temperature": 0, **body}
     problems = []
     s1, full = post("/v1/completions", body)
@@ -479,6 +506,8 @@ def completion_checks():
     compare_cmpl("cmpl/unicode", {"prompt": "Write three emoji:", "max_tokens": 16, "logprobs": 1})
     compare_cmpl("cmpl/prompt_logprobs", {"prompt": p, "max_tokens": 4, "prompt_logprobs": 1})
     compare_cmpl("cmpl/return_token_ids", {"prompt": p, "max_tokens": 6, "return_token_ids": True})
+    if not begin("cmpl/beam-search"):
+        return
     s, full = post("/v1/completions", {"model": model_name(), "prompt": p, "max_tokens": 8, "n": 2,
                                        "use_beam_search": True, "temperature": 0})
     report("cmpl/beam-search", [] if s == 200 and len(full.get("choices", [])) == 2 else [f"status {s}: {str(full)[:300]}"])
@@ -634,6 +663,8 @@ def anthropic_checks():
                             "required": ["name", "age"], "additionalProperties": False}}}},
     }
     for name, c in cases.items():
+        if not begin(f"anthropic/{name}"):
+            continue
         body = {**base, **c}
         problems = []
         s1, full = post("/v1/messages", body)
@@ -787,6 +818,8 @@ def responses_checks():
                             "required": ["name", "age"], "additionalProperties": False}}}},
     }
     for name, c in cases.items():
+        if not begin(f"responses/{name}"):
+            continue
         body = {**base, **c}
         problems = []
         s1, full = post("/v1/responses", body)
@@ -825,6 +858,8 @@ def responses_checks():
                     problems.append(f"logprob tokens full={fl[:8]} stream={sl[:8]}")
         report(f"responses/{name}", problems)
     # previous_response_id round trip
+    if not begin("responses/previous_response_id"):
+        return
     problems = []
     s, r1 = post("/v1/responses", {**base, "input": "My name is Ann. Reply OK.", "max_output_tokens": 40,
                                    "reasoning": {"effort": "none"}, "store": True})
@@ -852,6 +887,10 @@ for sname, fn in SUITES.items():
     except Exception:
         traceback.print_exc()
         FAILS.append(f"{sname}: exception {traceback.format_exc()[-300:]}")
+if RECORD_PATH:
+    with open(RECORD_PATH, "w", encoding="utf-8") as f:
+        json.dump(RECORD, f, ensure_ascii=False, indent=1)
+    print(f"recorded {len(RECORD)} responses to {RECORD_PATH}")
 print(f"\n{len(FAILS)} failure(s)")
 for f in FAILS:
     print(" -", f[:700])
