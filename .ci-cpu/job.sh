@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# Discovery run: differential checks against main with Qwen3-0.6B.
+# Discovery run: pooling and speech-to-text consistency checks.
 set -uo pipefail
 mkdir -p /tmp/ci-logs
 source .ci-cpu/env.sh
 git log -1 --format='HEAD %H %s'
-python -c "import vllm, torch; print('vllm', vllm.__file__, vllm.__version__, 'torch', torch.__version__)"
-SERVE_ARGS="--enforce-eager --max-model-len 4096 --no-enable-prefix-caching --enable-auto-tool-choice --tool-call-parser hermes --reasoning-parser qwen3"
-if ! .ci-cpu/serve.sh /tmp/ci-logs/server-qwen3.log Qwen/Qwen3-0.6B $SERVE_ARGS; then
-    echo "bf16 server failed, retrying with float32"
+run_suite() {
+    local name=$1 model=$2 suite=$3
+    shift 3
+    echo "########## $name: $model"
+    if .ci-cpu/serve.sh "/tmp/ci-logs/server-$name.log" "$model" --enforce-eager --no-enable-prefix-caching "$@"; then
+        python .ci-cpu/poolcheck.py http://127.0.0.1:8000 "$suite" 2>&1 | tee "/tmp/ci-logs/check-$name.txt"
+    else
+        echo "[FAIL] $name server did not start"
+    fi
     .ci-cpu/stop.sh
-    .ci-cpu/serve.sh /tmp/ci-logs/server-qwen3-fp32.log Qwen/Qwen3-0.6B $SERVE_ARGS --dtype float32 || exit 1
-fi
-python .ci-cpu/diffcheck.py http://127.0.0.1:8000 2>&1 | tee /tmp/ci-logs/diffcheck-qwen3.txt
-.ci-cpu/stop.sh
+}
+run_suite embed Qwen/Qwen3-Embedding-0.6B embed --runner pooling --convert embed --max-model-len 1024
+run_suite rerank BAAI/bge-reranker-base rerank --max-model-len 512
+run_suite classify cardiffnlp/twitter-roberta-base-sentiment-latest classify --max-model-len 512
+run_suite asr openai/whisper-tiny asr
 echo "===== server errors"
-grep -hE "Traceback|Error|ERROR" /tmp/ci-logs/server-*.log | sort | uniq -c | sort -rn | head -n 40
+grep -hE "Traceback|Error|ERROR" /tmp/ci-logs/server-*.log | sort | uniq -c | sort -rn | head -n 60
