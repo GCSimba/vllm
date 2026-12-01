@@ -1,0 +1,31 @@
+name: zz-cpu-validate
+on:
+  push:
+    branches: ['ci/cpu-validate-**']
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 30
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          df -h /
+          lscpu | grep -iE 'model name|^cpu\(s\)|flags' | cut -c1-400
+          free -g
+      - name: Setup
+        run: bash .ci-cpu/setup.sh
+      - name: Job
+        run: bash .ci-cpu/job.sh
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-logs
+          path: /tmp/ci-logs
+          if-no-files-found: ignore
